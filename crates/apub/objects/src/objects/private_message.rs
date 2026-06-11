@@ -34,7 +34,7 @@ use lemmy_db_views_private_message::PrivateMessageView;
 use lemmy_db_views_site::SiteView;
 use lemmy_diesel_utils::traits::Crud;
 use lemmy_utils::{
-  error::{LemmyError, LemmyErrorType, LemmyResult},
+  error::{LemmyError, LemmyErrorType, LemmyResult, UntranslatedError},
   utils::markdown::markdown_to_html,
 };
 use semver::{Version, VersionReq};
@@ -131,6 +131,15 @@ impl Object for ApubPrivateMessage {
     check_apub_id_valid_with_strictness(note.id.inner(), false, context).await?;
     let person = note.attributed_to.dereference(context).await?;
     InstanceActions::check_ban(&mut context.pool(), person.id, person.instance_id).await?;
+
+    // The sender of a federated private message is always remote (a local actor can never be
+    // the `actor`/`attributedTo` of an activity received over federation). Require that the
+    // recipient is local, so this instance doesn't become a passive store for private messages
+    // exchanged between two unrelated remote accounts.
+    let recipient = note.to[0].dereference(context).await?;
+    if !person.local && !recipient.local {
+      return Err(UntranslatedError::PrivateMessageRecipientNotLocal.into());
+    }
     Ok(())
   }
 

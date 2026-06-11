@@ -32,7 +32,11 @@ use lemmy_apub_objects::{
     instance::ApubSite,
     person::ApubPerson,
   },
-  utils::functions::{verify_person_in_community, verify_person_in_site_or_community},
+  utils::functions::{
+    check_apub_id_valid_with_strictness,
+    verify_person_in_community,
+    verify_person_in_site_or_community,
+  },
 };
 use lemmy_db_schema::{
   source::{
@@ -99,6 +103,14 @@ impl Activity for Report {
   }
 
   async fn verify(&self, context: &Data<Self::DataType>) -> LemmyResult<()> {
+    // Reject activities from blocklisted instances before any of the dereferences below, which
+    // can fetch (and persist) remote objects over HTTP. Mirrors the gate added to
+    // `RawAnnouncableActivities::receive` / `AnnounceActivity::receive` in
+    // `community/announce.rs` -- needed here too because a `Report` sent directly to the shared
+    // inbox is dispatched as `SharedInboxActivities::Report` and never goes through
+    // `announce.rs`.
+    check_apub_id_valid_with_strictness(self.actor.inner(), false, context).await?;
+
     let receiver = self.to[0].dereference(context).await?;
     verify_person_in_site_or_community(&self.actor, &receiver, context).await?;
     match self.object.dereference(context).await? {
@@ -188,6 +200,64 @@ impl Activity for Report {
       send_lemmy_activity(context, announce, community, inboxes.clone(), false).await?;
     }
 
+    Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use lemmy_apub_objects::utils::test::file_to_json_object;
+  use lemmy_db_schema::{
+    source::{
+      federation_blocklist::{FederationBlockList, FederationBlockListForm},
+      instance::Instance,
+    },
+    test_data::TestData,
+  };
+  use lemmy_utils::error::{LemmyErrorType, UntranslatedError};
+  use serial_test::serial;
+
+  /// `Report` activities sent directly to the shared inbox (`SharedInboxActivities::Report`)
+  /// never go through `community/announce.rs`'s blocklist gate, so `Report::verify` needs its
+  /// own check -- mirroring the gate added there.
+  ///
+  /// `report_page.json`'s `to[0]` (`http://enterprise.lemmy.ml/c/main`) and `object`
+  /// (`http://enterprise.lemmy.ml/post/7`) are not present in the test database, and
+  /// `LemmyContext::init_test_context()` sets `http_fetch_limit(0)`. So if either of those were
+  /// dereferenced before the blocklist check, `verify()` would fail with `Error::RequestLimit`
+  /// instead of `DomainBlocked`.
+  #[tokio::test]
+  #[serial]
+  async fn test_verify_rejects_blocklisted_actor_before_dereferencing() -> LemmyResult<()> {
+    let context = LemmyContext::init_test_context().await;
+    let test_data = TestData::create(&mut context.pool()).await?;
+
+    // report_page.json's actor is `http://ds9.lemmy.ml/u/lemmy_alpha`.
+    let blocked_instance = Instance::read_or_create(&mut context.pool(), "ds9.lemmy.ml").await?;
+    FederationBlockList::block(
+      &mut context.pool(),
+      &FederationBlockListForm::new(blocked_instance.id, None),
+    )
+    .await?;
+
+    let report: Report =
+      file_to_json_object("../apub/assets/lemmy/activities/community/report_page.json")?;
+    let err = report
+      .verify(&context)
+      .await
+      .expect_err("activity from blocklisted instance must be rejected");
+    assert!(
+      matches!(
+        err.error_type,
+        LemmyErrorType::UntranslatedError(Some(UntranslatedError::DomainBlocked(_)))
+      ),
+      "expected DomainBlocked (gate before to[0]/object dereference), got {:?}",
+      err.error_type
+    );
+
+    test_data.delete(&mut context.pool()).await?;
+    Instance::delete_all(&mut context.pool()).await?;
     Ok(())
   }
 }

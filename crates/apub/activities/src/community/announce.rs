@@ -18,7 +18,12 @@ use lemmy_api_utils::context::LemmyContext;
 use lemmy_apub_objects::{
   objects::community::ApubCommunity,
   utils::{
-    functions::{generate_to, verify_person_in_community, verify_visibility},
+    functions::{
+      check_apub_id_valid_with_strictness,
+      generate_to,
+      verify_person_in_community,
+      verify_visibility,
+    },
     protocol::{Id, InCommunity},
   },
 };
@@ -45,6 +50,10 @@ impl Activity for RawAnnouncableActivities {
   }
 
   async fn receive(self, context: &Data<Self::DataType>) -> Result<(), Self::Error> {
+    // Reject activities from blocklisted instances before `community()` below, which can fetch
+    // (and persist) remote objects referenced by the activity (eg via `inReplyTo`) over HTTP.
+    verify_activity_not_from_blocked_instance(&self.actor, context).await?;
+
     let activity: AnnouncableActivities = self.clone().try_into()?;
 
     // This is only for sending, not receiving so we reject it.
@@ -162,6 +171,11 @@ impl Activity for AnnounceActivity {
       return Err(UntranslatedError::CannotReceivePage.into());
     }
 
+    // Reject activities from blocklisted instances before `community()` below, which can fetch
+    // (and persist) remote objects referenced by the inner activity (eg via `inReplyTo`) over
+    // HTTP.
+    verify_activity_not_from_blocked_instance(object.actor(), context).await?;
+
     let community = object.community(context).await?;
     verify_urls_match(community.ap_id.inner(), self.actor.inner())?;
     verify_visibility(&self.to, &self.cc, &community)?;
@@ -212,4 +226,24 @@ async fn can_accept_activity_in_community(
     }
   }
   Ok(())
+}
+
+/// Reject an activity if its actor's instance is on the federation blocklist (or, with a strict
+/// allowlist, not on it).
+///
+/// This is deliberately the *first* thing both [`RawAnnouncableActivities::receive`] and
+/// [`AnnounceActivity::receive`] do with an activity, before calling `community()`.
+/// `InCommunity::community()` implementations (eg for `CreateOrUpdateNoteWrapper`) can
+/// dereference attacker-controlled URLs such as `inReplyTo`, fetching and persisting remote
+/// objects over HTTP. An activity from a blocklisted instance must not be able to trigger that,
+/// even though the activity itself will ultimately be rejected.
+///
+/// This only checks the actor's domain -- it's a cheap, cached, no-IO lookup (the framework has
+/// already dereferenced the actor for the HTTP signature check by the time `receive()` runs, so
+/// nothing here causes an additional fetch).
+async fn verify_activity_not_from_blocked_instance(
+  actor: &Url,
+  context: &Data<LemmyContext>,
+) -> LemmyResult<()> {
+  check_apub_id_valid_with_strictness(actor, false, context).await
 }

@@ -160,6 +160,9 @@ pub enum UntranslatedError {
   /// A remote community sent an activity to us, but actually no local user follows the community
   /// so the activity was rejected.
   CommunityHasNoFollowers(String),
+  /// A federated private message was rejected because neither its sender nor its recipient is
+  /// local to this instance.
+  PrivateMessageRecipientNotLocal,
 }
 
 cfg_select! {
